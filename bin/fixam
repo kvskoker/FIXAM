@@ -1,0 +1,687 @@
+#!/usr/bin/env bash
+# The fixam command: runs a Docker installation of FIXAM on a server.
+# Install it once with: sudo bash bin/fixam install
+# Every command is described in docs/SERVER_GUIDE.md and in "fixam help".
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+SELF="$ROOT/bin/fixam"
+COMMAND_FILE=/usr/local/bin/fixam
+MARK="# Written by the FIXAM installer"
+BACKUP_UNIT=fixam-backup
+BACKUP_COMMAND=/usr/local/bin/fixam-backup
+BACKUP_ENV=/etc/fixam/backup.env
+RCLONE_CONF=/etc/fixam/rclone.conf
+BACKUP_STATE=/var/lib/fixam/backup.state
+BACKUP_REPO=/var/backups/fixam-restic
+STAGE=/var/backups/fixam-stage
+MAILCOW=/opt/mailcow-dockerized
+MAIL_BACKUP=/var/backups/mailcow
+KEEP_DUMPS=5
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: fixam <command>
+
+  status               Is everything running, reachable and backed up?
+  start [part]         Start the platform, or one part
+  stop [part|all]      Stop the platform. The AI engine keeps running, because
+                       other apps may use it; "stop all" stops that too
+  restart [part]       Restart the bot, API and website, or one part
+  logs [part] [-f]     Show recent log lines. -f keeps following
+  update               Get the latest code from GitHub and redeploy
+  update --rebuild     Redeploy even when there is no new code
+  migrate              Apply waiting database changes, without redeploying
+
+Backups (need sudo):
+  backup               Run the nightly backup now
+  backup list          Show the stored backups
+  backup test [offsite]  Prove that the latest one can be restored
+  backup extract <folder> [offsite]  Unpack the latest one into an empty folder
+  backup setup         Keep nightly backups on this server
+  backup drive         Copy a full backup to Google Drive every week, the last 2
+  backup offsite <repository>  The same, to other storage (see docs/SERVER_GUIDE.md)
+  backup weekly        Make the weekly copy now
+
+  admin <command>      Administrator access: list, check-2fa, grant, reset-password
+  install              Install this command (needs sudo)
+
+Parts: backend (bot and API), frontend (website), ai-engine, postgres, nominatim (addresses)
+EOF
+}
+
+# ── Running things as the right user ─────────────────────────────────────────
+# Code and containers belong to the folder's owner. With sudo we step back to
+# that user, so nothing in the folder ends up owned by root.
+OWNER="$(stat -c %U "$ROOT")"
+own() {
+    if [ "$(id -u)" -eq 0 ] && [ "$OWNER" != root ]; then
+        setpriv --reuid "$OWNER" --regid "$(id -g "$OWNER")" --init-groups env HOME="$(getent passwd "$OWNER" | cut -d: -f6)" "$@"
+    else
+        "$@"
+    fi
+}
+# The same build must give the same image, or every update would needlessly
+# restart parts that did not change (the AI engine takes minutes to load).
+dc()  { own env BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker compose --project-directory "$ROOT" "$@"; }
+gitc() { own git -C "$ROOT" "$@"; }
+
+need_access() {
+    cd "$ROOT" || exit 1
+    [ "$(id -u)" -eq 0 ] || [ "$(id -un)" = "$OWNER" ] || die "Run this with sudo, or as $OWNER."
+    own docker info >/dev/null 2>&1 || die "Docker is not running, or $OWNER may not use it. See: systemctl status docker"
+    local problem
+    problem="$(dc config --quiet 2>&1)" || die "The settings are not valid: $problem"
+}
+need_root() { [ "$(id -u)" -eq 0 ] || die "This needs sudo: sudo fixam $*"; }
+
+# One change at a time.
+lock() {
+    exec 9<"$ROOT/docker-compose.yml"
+    flock -n 9 || die "Another fixam command is changing the platform. Try again when it is done."
+}
+
+# ── Parts ────────────────────────────────────────────────────────────────────
+parts() { dc config --services | sort; }
+check_part() { parts | grep -qx -- "$1" || die "Unknown part: $1. Choose from: $(parts | paste -sd' ')"; }
+container() { dc ps -aq "$1" 2>/dev/null | head -n 1; }
+address() { dc port "$1" "$2" 2>/dev/null | head -n 1 | sed 's/^0\.0\.0\.0/127.0.0.1/; s/^\[::\]/127.0.0.1/'; }
+
+url_of() {
+    local path inner a
+    case "$1" in
+        backend) inner=5000; path=/healthz ;;
+        frontend) inner=80; path=/ ;;
+        ai-engine) inner=8000; path=/health ;;
+        nominatim) inner=8080; path=/status ;;
+        *) return 1 ;;
+    esac
+    a="$(address "$1" "$inner")"
+    [ -n "$a" ] && [ "${a##*:}" != 0 ] && echo "http://$a$path"
+}
+answers() { local u; u="$(url_of "$1")" && curl -fsS -m 8 -o /dev/null "$u" 2>/dev/null; }
+sql() { dc exec -T postgres sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$@"; }
+
+wait_for() { # part, seconds
+    local end=$((SECONDS + $2)) id
+    id="$(container "$1")"
+    while [ $SECONDS -lt $end ]; do
+        if [ "$1" = postgres ]; then sql -c 'SELECT 1' </dev/null >/dev/null 2>&1 && return 0
+        else answers "$1" && return 0; fi
+        # Crashing again and again: no use waiting longer.
+        [ "$(own docker inspect -f '{{.RestartCount}}' "$id" 2>/dev/null || echo 0)" -lt 6 ] || return 1
+        sleep 2
+    done
+    return 1
+}
+
+report() { # waits for the parts people depend on
+    local p bad=0
+    for p in postgres backend frontend; do
+        if wait_for "$p" 90; then say "$p is running."; else warn "$p does not answer. See: fixam logs $p"; bad=1; fi
+    done
+    answers ai-engine || say "The AI engine is still loading. That can take a few minutes; the bot works meanwhile, without transcription."
+    return $bad
+}
+
+cmd_status() {
+    local bad=0 p id state boot reply sched when result
+    printf '%-11s %-11s %-15s %s\n' PART STATE "STARTS AT BOOT" ANSWERING
+    for p in $(parts); do
+        id="$(container "$p")"
+        state=missing; boot=-; reply=-
+        if [ -n "$id" ]; then
+            state="$(own docker inspect -f '{{.State.Status}}' "$id")"
+            case "$(own docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$id")" in
+                always|unless-stopped) boot=yes ;; *) boot=no ;;
+            esac
+            case "$state" in running|restarting) ;; *) boot=no ;; esac
+        fi
+        if [ "$state" = running ]; then
+            if [ "$p" = postgres ]; then
+                if sql -c 'SELECT 1' </dev/null >/dev/null 2>&1; then reply=yes; else reply=NO; fi
+            elif [ -n "$(url_of "$p")" ]; then
+                if answers "$p"; then reply=yes; else reply=NO; fi
+            fi
+        fi
+        [ "$state" = running ] && [ "$reply" != NO ] || bad=1
+        printf '%-11s %-11s %-15s %s\n' "$p" "$state" "$boot" "$reply"
+    done
+    say
+    systemctl is-enabled -q docker 2>/dev/null || { warn "Docker does not start at boot. Fix: sudo systemctl enable docker"; bad=1; }
+    say "Version:      $(gitc log -1 --format='%h, %cd, %s' --date=short)"
+    backup_status || bad=1
+    say "Disk space:   $(df -h --output=avail,pcent "$ROOT" | awk 'NR==2{print $1 " free, " $2 " used"}')"
+    return $bad
+}
+
+state_get() { sed -n "s/^$1=//p" "$BACKUP_STATE" 2>/dev/null; }
+state_set() {
+    local keep; keep="$(grep -v "^$1=" "$BACKUP_STATE" 2>/dev/null)"
+    mkdir -p "${BACKUP_STATE%/*}"
+    printf '%s\n' ${keep:+"$keep"} "$1=$2" > "$BACKUP_STATE.tmp" && mv "$BACKUP_STATE.tmp" "$BACKUP_STATE"
+}
+day() { if [ -n "${1:-}" ]; then date -u -d "@$1" '+%Y-%m-%d %H:%M UTC'; else echo never; fi; }
+
+backup_status() {
+    local bad=0 now last off where note=''
+    now="$(date +%s)"
+    if ! systemctl cat "$BACKUP_UNIT.timer" >/dev/null 2>&1; then
+        say "Backups:      no nightly backup is set up. Run: sudo fixam backup setup"; return 1
+    fi
+    systemctl is-active -q "$BACKUP_UNIT.timer" || { note=" THE NIGHTLY SCHEDULE IS OFF."; bad=1; }
+    if [ "$(systemctl show -p Result --value "$BACKUP_UNIT.service")" != success ]; then
+        note="$note THE LATEST RUN HAD A PROBLEM. See: sudo journalctl -u $BACKUP_UNIT -n 40"; bad=1
+    fi
+    if [ ! -f "$BACKUP_STATE" ]; then
+        say "Backups:      made by an older script.$note"; return $bad
+    fi
+    last="$(state_get backup)"; off="$(state_get offsite)"; where="$(state_get where)"
+    [ $((now - ${last:-0})) -lt 172800 ] || { note=" TOO OLD.$note"; bad=1; }
+    say "Last backup:  $(day "$last").$note"
+    if [ -z "$where" ]; then say "Weekly copy:  not set up. Run: sudo fixam backup drive"
+    else
+        note=''; [ $((now - ${off:-0})) -lt 777600 ] || { note=" - TOO OLD"; bad=1; }
+        say "Weekly copy:  $(day "$off") on $where$note"
+    fi
+    return $bad
+}
+
+cmd_start() {
+    lock
+    if [ -n "${1:-}" ]; then check_part "$1"; dc up -d --no-build "$1" || die "Could not start $1."; return; fi
+    dc up -d --no-build || die "Not everything started. See: fixam status"
+    report
+}
+
+cmd_stop() {
+    lock
+    case "${1:-}" in
+        '') # shellcheck disable=SC2046
+            dc stop $(parts | grep -vx ai-engine) || die "Could not stop everything."
+            say "Stopped, also after a reboot, until: fixam start"
+            say "The AI engine keeps running because other apps on this server may use it." ;;
+        all) dc stop || die "Could not stop everything."
+             say "Stopped, also after a reboot, until: fixam start" ;;
+        *) check_part "$1"; dc stop "$1" ;;
+    esac
+}
+
+cmd_restart() {
+    lock
+    if [ -n "${1:-}" ]; then
+        check_part "$1"
+        # "up" also applies changed settings from .env, which "restart" would not.
+        dc up -d --no-build --no-deps --force-recreate "$1" || die "Could not restart $1."
+    else
+        dc up -d --no-build --no-deps --force-recreate backend frontend || die "Could not restart."
+    fi
+    report
+}
+
+cmd_logs() {
+    local part='' follow=() a
+    for a in "$@"; do
+        case "$a" in -f) follow=(-f) ;; *) check_part "$a"; part=$a ;; esac
+    done
+    dc logs --tail=100 "${follow[@]}" ${part:+"$part"}
+}
+
+# ── Database changes ─────────────────────────────────────────────────────────
+# A fresh database gets every migration through docker-compose.yml. An existing
+# one does not, so the applied ones are recorded in the database itself.
+quote() { printf "'%s'" "${1//\'/\'\'}"; }
+migration_files() { # oldest first
+    local f
+    for f in "$ROOT"/backend/db/migration_*.sql; do
+        [ -f "$f" ] || continue
+        printf '%s %s\n' "$(gitc log --diff-filter=A --format=%ct -1 -- "backend/db/${f##*/}" | grep . || echo 9999999999)" "${f##*/}"
+    done | sort -k1,1n -k2,2 | cut -d' ' -f2
+}
+record() { sql -c "INSERT INTO applied_migrations (name) VALUES ($(quote "$1")) ON CONFLICT DO NOTHING" </dev/null; }
+
+# Tables and columns a migration creates, as "table column" ("-" for a table).
+creates() {
+    sed 's/--.*//' "$ROOT/backend/db/$1" | tr '\n' ' ' | tr ';' '\n' | awk '
+        {
+            s = tolower($0)
+            if (match(s, /create table if not exists [a-z_0-9]+/)) {
+                n = split(substr(s, RSTART, RLENGTH), w, " "); print w[n], "-"; next }
+            if (!match(s, /alter table (if exists )?(only )?[a-z_0-9]+/)) next
+            n = split(substr(s, RSTART, RLENGTH), w, " "); t = w[n]
+            while (match(s, /add column if not exists [a-z_0-9]+/)) {
+                n = split(substr(s, RSTART, RLENGTH), w, " "); print t, w[n]; s = substr(s, RSTART + RLENGTH) }
+        }'
+}
+present() { # does the database already have what this migration creates?
+    local t c q=''
+    while read -r t c; do
+        if [ "$c" = - ]; then q="$q AND to_regclass('public.$t') IS NOT NULL"
+        else q="$q AND EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='$t' AND column_name='$c')"; fi
+    done < <(creates "$1")
+    [ "$(sql -At -c "SELECT true $q" </dev/null)" = t ]
+}
+
+# First use: recognise what an existing database already has.
+prepare_migrations() {
+    local exists f
+    exists="$(sql -At -c "SELECT to_regclass('public.applied_migrations') IS NOT NULL" </dev/null)" || die "The database does not answer. See: fixam logs postgres"
+    [ "$exists" = f ] || return 0
+    local values=''
+    for f in $(migration_files); do
+        if present "$f"; then values="$values${values:+,}($(quote "$f"))"; fi
+    done
+    sql <<EOF || die "Could not prepare the list of database changes."
+BEGIN;
+CREATE TABLE applied_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now());
+${values:+INSERT INTO applied_migrations (name) VALUES $values;}
+COMMIT;
+EOF
+}
+waiting_migrations() {
+    local done_list
+    done_list="$(sql -At -c 'SELECT name FROM applied_migrations' </dev/null)" || die "Could not read the list of database changes."
+    migration_files | grep -vxF -f <(printf '%s\n' "$done_list") || true
+}
+
+dump_database() {
+    local dir="$ROOT/.git/fixam-dumps" file
+    file="$dir/before-update-$(date -u +%Y%m%d-%H%M%S).dump"
+    own mkdir -p "$dir" && own chmod 700 "$dir" || die "Could not create $dir"
+    if ! dc exec -T postgres sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' </dev/null | own tee "$file.part" >/dev/null \
+        || [ "$(head -c 5 "$file.part")" != PGDMP ]; then
+        rm -f "$file.part"; die "Could not save a copy of the database, so nothing was changed."
+    fi
+    own mv "$file.part" "$file"
+    # Only copies made here, and only the oldest ones.
+    find "$dir" -maxdepth 1 -name 'before-update-*.dump' | sort | head -n -"$KEEP_DUMPS" | while read -r old; do rm -f "$old"; done
+    say "Copy of the database saved: $file"
+}
+
+apply_migrations() {
+    local f
+    for f in $1; do
+        say "Applying $f"
+        sql < "$ROOT/backend/db/$f" >/dev/null || { warn "$f failed."; return 1; }
+        record "$f" || return 1
+    done
+}
+
+cmd_migrate() {
+    lock
+    prepare_migrations
+    local waiting; waiting="$(waiting_migrations)"
+    [ -n "$waiting" ] || { say "The database is up to date."; return; }
+    dump_database
+    apply_migrations "$waiting" || die "Stopped there. Fix that file, then run: fixam migrate"
+    say "The database is up to date."
+}
+
+# ── Update ───────────────────────────────────────────────────────────────────
+built_images() { dc config --format json | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+for n, s in sorted(c["services"].items()):
+    if "build" in s: print(n, s.get("image") or c["name"] + "-" + n)'; }
+
+cmd_update() {
+    local rebuild=false
+    case "${1:-}" in '') ;; --rebuild) rebuild=true ;; *) die "Unknown option: $1" ;; esac
+    lock
+    step "Checking for updates"
+    local mark="$ROOT/.git/fixam-deployed" old new upstream deployed changed
+    old="$(gitc rev-parse HEAD)" || die "$ROOT is not a git checkout."
+    upstream="$(gitc rev-parse --abbrev-ref '@{u}' 2>/dev/null)" || die "This branch does not follow GitHub. Fix: git -C $ROOT branch -u origin/main"
+    changed="$(gitc status --porcelain --untracked-files=no)"
+    [ -z "$changed" ] || die "These files were changed on this server. Undo or commit that first:
+$changed"
+    GIT_TERMINAL_PROMPT=0 gitc fetch --quiet || die "Could not reach GitHub. The platform keeps running."
+    new="$(gitc rev-parse '@{u}')"
+    if [ "$(gitc merge-base HEAD "$new")" = "$new" ]; then new=$old
+    else gitc merge-base --is-ancestor HEAD "$new" || die "This server has commits that $upstream does not have. Nothing was changed."; fi
+    deployed="$(cat "$mark" 2>/dev/null)"
+    wait_for postgres 5 || die "The database is not running. Start it first: fixam start"
+    prepare_migrations
+    if [ "$old" = "$new" ] && [ "$deployed" = "$new" ] && [ $rebuild = false ] && [ -z "$(waiting_migrations)" ]; then
+        say "Already up to date."; return
+    fi
+    [ "$(df --output=avail -k "$ROOT" | tail -1)" -gt 5000000 ] || die "Less than 5 GB of disk space is free. Nothing was changed."
+    if [ "$old" != "$new" ]; then
+        gitc --no-pager log --oneline --no-decorate "$old..$new" | head -n 20
+        gitc merge --ff-only --quiet "$new" || die "Could not update the code. Nothing was changed."
+    else
+        say "No new code. Redeploying what is here."
+    fi
+    back() { gitc reset --keep --quiet "$old" || warn "The code could not be set back to $old."; }
+
+    step "Building. The platform keeps running meanwhile"
+    local images part image id
+    if ! dc config --quiet || ! images="$(built_images)"; then back; die "The new settings are not valid. The old version keeps running."; fi
+    # Remember what runs now, so a bad version can be put back.
+    while read -r part image; do
+        id="$(container "$part")"
+        [ -z "$id" ] || own docker tag "$(own docker inspect -f '{{.Image}}' "$id")" "$image:fixam-previous" || { back; die "Could not keep the current version."; }
+    done <<<"$images"
+    put_back_images() {
+        while read -r part image; do
+            ! own docker image inspect "$image:fixam-previous" >/dev/null 2>&1 || own docker tag "$image:fixam-previous" "$image"
+        done <<<"$images"
+    }
+    if ! dc build; then
+        put_back_images; back
+        die "The build failed. The old version keeps running."
+    fi
+
+    local waiting; waiting="$(waiting_migrations)"
+    if [ -n "$waiting" ]; then
+        step "Updating the database"
+        ( dump_database ) || { put_back_images; back; exit 1; }
+        if ! apply_migrations "$waiting"; then
+            put_back_images; back
+            die "A database change failed. The old version keeps running."
+        fi
+    fi
+
+    step "Restarting what changed"
+    if dc up -d --no-build && report; then
+        printf '%s\n' "$new" | own tee "$mark" >/dev/null
+        say; say "FIXAM is up to date: $(gitc log -1 --format='%h %s')"
+        return
+    fi
+    warn "The new version does not work. Last log lines of the backend:"
+    dc logs --tail=25 backend >&2
+    step "Putting the previous version back"
+    put_back_images; back
+    dc up -d --no-build && report || die "The previous version does not answer either. See: fixam status"
+    [ -z "$waiting" ] || say "Database changes were kept. The copy from before is in $ROOT/.git/fixam-dumps"
+    die "The update was undone. The previous version is running."
+}
+
+# ── Backups ──────────────────────────────────────────────────────────────────
+# Nightly: database, uploads, settings and mail, encrypted, on this server.
+# Weekly: a complete copy to OFFSITE_REPOSITORY, which can be any place restic
+# supports (Google Drive, S3 storage, another server over SFTP).
+load_backup_env() {
+    [ -f "$BACKUP_ENV" ] || die "Backups are not set up. Run: sudo fixam backup setup"
+    set -a; . "$BACKUP_ENV"; set +a
+    export RCLONE_CONFIG="$RCLONE_CONF" XDG_CACHE_HOME="${XDG_CACHE_HOME:-/var/cache}"
+}
+on_this_server() { case "${RESTIC_REPOSITORY:-}" in /*) return 0 ;; *) return 1 ;; esac; }
+offsite() { # restic on the weekly copy
+    # In this order: the second assignment would already change what the first reads.
+    RESTIC_FROM_REPOSITORY="$RESTIC_REPOSITORY" RESTIC_REPOSITORY="$OFFSITE_REPOSITORY" \
+        RESTIC_FROM_PASSWORD="$RESTIC_PASSWORD" restic --retry-lock 5m "$@"
+}
+note() { say "[$(date +%H:%M:%S)] $*"; }
+
+backup_run() {
+    need_access
+    load_backup_env
+    on_this_server || die "This backup still uses the old storage. Run: sudo fixam backup setup"
+    exec 8<"$BACKUP_ENV"; flock -n 8 || die "A backup is already running."
+    local failed='' core=ok uploads paths=()
+    problem() { failed="$failed${failed:+, }$1"; note "FAILED: $1" >&2; }
+    [ -z "${HC_URL:-}" ] || curl -fsS -m 10 "$HC_URL/start" >/dev/null 2>&1
+
+    # The same folder every night: restic groups snapshots by path, so a random
+    # one would keep every snapshot forever.
+    install -d -m 700 "$STAGE"
+    note "Saving the database"
+    if dc exec -T postgres sh -c 'exec pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' </dev/null > "$STAGE/fixam.dump.part" \
+        && [ "$(head -c 5 "$STAGE/fixam.dump.part")" = PGDMP ]; then
+        mv "$STAGE/fixam.dump.part" "$STAGE/fixam.dump"; paths+=("$STAGE/fixam.dump")
+    else
+        rm -f "$STAGE/fixam.dump.part"; core=; problem "database"
+    fi
+    uploads="$(uploads_folder)"
+    if [ -d "$uploads" ]; then paths+=("$uploads"); else core=; problem "uploaded files"; fi
+    local f
+    for f in "$ROOT/.env" "$ROOT/docker-compose.prod.yml" "$MAILCOW/mailcow.conf"; do [ ! -f "$f" ] || paths+=("$f"); done
+    if [ -d "$MAILCOW" ]; then
+        note "Saving mail"
+        # Made in advance: mailcow's script would otherwise ask, and nobody is there to answer.
+        mkdir -p "$MAIL_BACKUP"
+        if MAILCOW_BACKUP_LOCATION="$MAIL_BACKUP" "$MAILCOW/helper-scripts/backup_and_restore.sh" \
+            backup all --delete-days 3 </dev/null >"$STAGE/mailcow.log" 2>&1; then :
+        else problem "mail"; tail -n 20 "$STAGE/mailcow.log" >&2; fi
+        paths+=("$MAIL_BACKUP")
+    fi
+
+    # Store whatever worked: a partial backup beats none.
+    note "Storing"
+    if restic --retry-lock 5m backup --quiet --tag "fixam,${core:-partial}" "${paths[@]}"; then
+        if [ -n "$core" ]; then state_set backup "$(date +%s)"; fi
+        # Only after a good night, so failures never push out good backups.
+        [ -n "$failed" ] || restic --retry-lock 5m forget --quiet --tag fixam --group-by '' --prune \
+            --keep-daily 7 --keep-weekly 4 --keep-monthly 6 || problem "removing old backups"
+    else
+        core=; problem "storing the backup"
+    fi
+    if [ -n "${OFFSITE_REPOSITORY:-}" ] && [ -n "$core" ]; then
+        local last; last="$(state_get offsite)"
+        if [ "${1:-}" = weekly ] || [ $(($(date +%s) - ${last:-0})) -gt 561600 ]; then
+            backup_offsite || problem "weekly copy"
+        fi
+    fi
+    if [ -n "$failed" ]; then note "Finished with problems: $failed" >&2; exit 1; fi
+    note "Backup complete."
+    [ -z "${HC_URL:-}" ] || curl -fsS -m 10 "$HC_URL" >/dev/null 2>&1
+    exit 0
+}
+
+uploads_folder() {
+    local v; v="$(dc config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["volumes"]["uploads-data"]["name"])')"
+    own docker volume inspect -f '{{.Mountpoint}}' "$v" 2>/dev/null
+}
+
+backup_offsite() {
+    note "Copying the full backup to $(state_get where)"
+    offsite --pack-size 64 copy --quiet --tag fixam,ok latest || return 1
+    # The new copy must be sound before older ones go.
+    offsite check --quiet || { note "The copy did not pass its check. Older copies were kept." >&2; return 1; }
+    offsite forget --quiet --tag fixam --group-by '' --keep-last 2 --prune || return 1
+    state_set offsite "$(date +%s)"
+}
+
+backup_setup() {
+    need_access
+    command -v restic >/dev/null || die "restic is needed. Run: sudo apt-get install -y restic"
+    local old=''
+    if [ -f "$BACKUP_ENV" ]; then
+        load_backup_env
+        on_this_server || old="${RESTIC_REPOSITORY:-}"
+    else
+        RESTIC_PASSWORD="$(openssl rand -hex 24)"
+    fi
+    [ -n "${RESTIC_PASSWORD:-}" ] || die "RESTIC_PASSWORD is missing in $BACKUP_ENV"
+    export RESTIC_PASSWORD
+    if ! on_this_server; then
+        if [ ! -f "$BACKUP_REPO/config" ]; then
+            install -d -m 700 "$BACKUP_REPO"
+            RESTIC_REPOSITORY="$BACKUP_REPO" restic init --quiet || die "Could not create $BACKUP_REPO"
+        fi
+        if [ -n "$old" ]; then
+            step "Bringing the earlier backups over from the old storage"
+            if RESTIC_REPOSITORY="$BACKUP_REPO" RESTIC_FROM_REPOSITORY="$old" RESTIC_FROM_PASSWORD="$RESTIC_PASSWORD" restic copy; then
+                say "Done. The originals on the old storage were not changed."
+            else
+                warn "The earlier backups could not all be copied. New backups will work. To try again, run this command again
+         after: sudo cp $BACKUP_ENV.old-storage $BACKUP_ENV"
+            fi
+            cp -p "$BACKUP_ENV" "$BACKUP_ENV.old-storage"
+        fi
+        install -d -m 700 "${BACKUP_ENV%/*}"
+        ( umask 077
+          { echo "# Settings of the FIXAM backup. RESTIC_PASSWORD is the only key to it."
+            echo "RESTIC_REPOSITORY=$BACKUP_REPO"
+            if [ -f "$BACKUP_ENV" ]; then grep -E '^(RESTIC_PASSWORD|HC_URL)=' "$BACKUP_ENV"; else echo "RESTIC_PASSWORD=$RESTIC_PASSWORD"; fi
+            echo "# Where the weekly full copy goes. Set by: fixam backup drive"
+            echo "OFFSITE_REPOSITORY="
+          } > "$BACKUP_ENV.new" ) || die "Could not write $BACKUP_ENV"
+        mv "$BACKUP_ENV.new" "$BACKUP_ENV"
+        state_set where ''
+    fi
+    if [ -f "$BACKUP_COMMAND" ] && ! grep -qF "$MARK" "$BACKUP_COMMAND"; then
+        mv "$BACKUP_COMMAND" "$BACKUP_COMMAND.old"; say "Your earlier backup script was kept as $BACKUP_COMMAND.old"
+    fi
+    printf '#!/bin/sh\n%s\nexec bash "%s" backup run "$@"\n' "$MARK" "$SELF" > "$BACKUP_COMMAND"; chmod 755 "$BACKUP_COMMAND"
+    [ -e /usr/local/bin/fixam-restic ] || { printf '#!/bin/bash\n%s\nset -a; . %s; set +a\nexec restic "$@"\n' "$MARK" "$BACKUP_ENV" > /usr/local/bin/fixam-restic; chmod 755 /usr/local/bin/fixam-restic; }
+    local u=/etc/systemd/system/$BACKUP_UNIT
+    [ -f "$u.service" ] || printf '[Unit]\nDescription=FIXAM nightly backup\n[Service]\nType=oneshot\nExecStart=%s\n' "$BACKUP_COMMAND" > "$u.service"
+    [ -f "$u.timer" ] || printf '[Unit]\nDescription=Run FIXAM backup nightly\n[Timer]\nOnCalendar=*-*-* 02:30:00\nPersistent=true\nRandomizedDelaySec=600\n[Install]\nWantedBy=timers.target\n' > "$u.timer"
+    grep -q "$BACKUP_COMMAND" "$u.service" || die "$u.service runs something else than $BACKUP_COMMAND. Change its ExecStart line, then run this again."
+    systemctl daemon-reload
+    systemctl enable --now -q "$BACKUP_UNIT.timer" || die "Could not turn on the nightly schedule."
+    say
+    say "Nightly backups are now kept on this server, in $BACKUP_REPO."
+    say "Keep the RESTIC_PASSWORD from $BACKUP_ENV in your password manager. Without it no backup can be opened."
+    say "Next: sudo fixam backup, then sudo fixam backup drive"
+}
+
+backup_drive() {
+    load_backup_env
+    on_this_server || die "First run: sudo fixam backup setup"
+    command -v rclone >/dev/null || die "rclone is needed. Run: sudo apt-get install -y rclone"
+    local client="${1:-/opt/fenam/credentials.json}"
+    [ -f "$client" ] || die "Google client file not found: $client. Use: sudo fixam backup drive /path/to/credentials.json"
+    python3 "$ROOT/bin/fixam_drive.py" "$client" "$RCLONE_CONF" || exit 1
+    use_offsite "rclone:fixamdrive:FIXAM backups" "Google Drive"
+}
+
+backup_offsite_to() {
+    load_backup_env
+    on_this_server || die "First run: sudo fixam backup setup"
+    local name
+    case "${1:-}" in
+        s3:*) [ -n "${AWS_ACCESS_KEY_ID:-}" ] || die "First add AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY to $BACKUP_ENV"
+              name="S3 storage (${1#s3:})" ;;
+        sftp:*) name="backup server (${1#sftp:})" ;;
+        /*) name="$1" ;;
+        *) die "Use: sudo fixam backup offsite s3:https://HOST/BUCKET/fixam, sftp:USER@HOST:/FOLDER or /mounted/folder" ;;
+    esac
+    use_offsite "$1" "$name"
+}
+
+use_offsite() { # repository, name for people
+    [[ "$1" != *\'* ]] || die "The address must not contain quotes."
+    OFFSITE_REPOSITORY="$1"
+    if ! offsite cat config >/dev/null 2>&1; then
+        offsite init --quiet --copy-chunker-params || die "Could not prepare the place for the weekly copy."
+    fi
+    sed -i '/^OFFSITE_REPOSITORY=/d' "$BACKUP_ENV"; printf "OFFSITE_REPOSITORY='%s'\n" "$1" >> "$BACKUP_ENV"
+    state_set where "$2"; state_set offsite ''
+    say "Connected. The first copy is made with the next backup. To do it now: sudo fixam backup"
+}
+
+backup_test() {
+    need_access; load_backup_env
+    local db=fixam_restore_test tables live copy r=(restic) where="this server"
+    if [ "${1:-}" = offsite ]; then
+        [ -n "${OFFSITE_REPOSITORY:-}" ] || die "There is no weekly copy yet. Run: sudo fixam backup drive"
+        r=(offsite); where="$(state_get where)"
+    fi
+    pgsh() { dc exec -T postgres sh -c "$1"; }
+    say "Restoring the latest backup from $where into a separate test database"
+    pgsh "dropdb --if-exists -U \"\$POSTGRES_USER\" $db && createdb -U \"\$POSTGRES_USER\" $db" </dev/null >/dev/null 2>&1 || die "Could not make the test database."
+    local ok=0
+    "${r[@]}" dump --tag fixam,ok latest "$STAGE/fixam.dump" | pgsh "pg_restore --exit-on-error -U \"\$POSTGRES_USER\" -d $db" || ok=1
+    if [ $ok -eq 0 ]; then
+        printf '%-10s %10s %10s\n' '' BACKUP NOW
+        for tables in issues users votes; do
+            copy="$(pgsh "psql -XAt -U \"\$POSTGRES_USER\" -d $db -c 'SELECT count(*) FROM $tables'" </dev/null)"
+            live="$(sql -At -c "SELECT count(*) FROM $tables" </dev/null)"
+            printf '%-10s %10s %10s\n' "$tables" "${copy:-?}" "${live:-?}"
+        done
+        live="$(uploads_folder)"
+        copy="$("${r[@]}" ls --tag fixam,ok --json latest "$live" --recursive | python3 -c 'import json,sys; print(sum(json.loads(l).get("type")=="file" for l in sys.stdin))')"
+        printf '%-10s %10s %10s\n' files "$copy" "$(find "$live" -type f | wc -l)"
+    fi
+    pgsh "dropdb --if-exists -U \"\$POSTGRES_USER\" $db" </dev/null >/dev/null 2>&1
+    [ $ok -eq 0 ] || die "The backup could not be restored."
+    say "The backup can be restored. The live platform was not touched."
+}
+
+backup_extract() {
+    load_backup_env
+    local r=(restic) to="${1:-}"
+    [[ "$to" = /* ]] || die "Use: sudo fixam backup extract /empty/folder [offsite]"
+    [ -z "$(ls -A "$to" 2>/dev/null)" ] || die "$to is not empty."
+    if [ "${2:-}" = offsite ]; then
+        [ -n "${OFFSITE_REPOSITORY:-}" ] || die "There is no weekly copy yet. Run: sudo fixam backup drive"
+        r=(offsite)
+    fi
+    install -d -m 700 "$to"
+    "${r[@]}" restore --tag fixam,ok latest --target "$to" || die "Could not unpack the backup."
+    say; say "Database:  $to$STAGE/fixam.dump"
+    say "Uploads:   $(find "$to" -type d -path '*uploads*/_data' | head -n 1)"
+    say "Settings:  $(find "$to" -name .env | head -n 1)"
+}
+
+cmd_backup() {
+    need_root "backup $*"
+    local what="${1:-now}"; [ $# -eq 0 ] || shift
+    case "$what" in
+        now)
+            systemctl cat "$BACKUP_UNIT.service" >/dev/null 2>&1 || die "Backups are not set up. Run: sudo fixam backup setup"
+            say "Backing up. This can take several minutes."
+            local since ok=0; since="$(date '+%Y-%m-%d %H:%M:%S')"
+            systemctl start "$BACKUP_UNIT.service" 2>/dev/null || ok=1
+            journalctl -u "$BACKUP_UNIT.service" --since "$since" -o cat --no-pager \
+                | grep -vE "^(Starting|Finished|Failed to start) |^$BACKUP_UNIT.service: " | tail -n 25
+            [ $ok -eq 0 ] || die "The backup had a problem." ;;
+        run) backup_run "$@" ;;
+        weekly) backup_run weekly ;;
+        setup) backup_setup ;;
+        drive) backup_drive "$@" ;;
+        offsite) backup_offsite_to "$@" ;;
+        test) backup_test "$@" ;;
+        extract) backup_extract "$@" ;;
+        list)
+            load_backup_env
+            say "On this server:"; restic snapshots --compact
+            [ -z "${OFFSITE_REPOSITORY:-}" ] || { say; say "Weekly copies on $(state_get where):"; offsite snapshots --compact; } ;;
+        *) die "Unknown option: $what" ;;
+    esac
+}
+
+# ── Install ──────────────────────────────────────────────────────────────────
+cmd_install() {
+    need_root install
+    [ ! -e "$COMMAND_FILE" ] || grep -qF "$MARK" "$COMMAND_FILE" || die "$COMMAND_FILE already exists and is something else. Nothing was changed."
+    need_access
+    printf '#!/bin/sh\n%s\nexec bash "%s" "$@"\n' "$MARK" "$SELF" > "$COMMAND_FILE"
+    chmod 755 "$COMMAND_FILE"
+    systemctl enable -q docker 2>/dev/null || warn "Could not make Docker start at boot."
+    say "Installed. Try: fixam status"
+    wait_for postgres 5 || return 0
+    prepare_migrations
+    local waiting; waiting="$(waiting_migrations)"
+    [ -z "$waiting" ] || { say; say "These database changes seem not to be applied yet:"; printf '  %s\n' $waiting; say "Apply them with: fixam migrate"; }
+}
+
+# Read the whole file before running: an update replaces it while it runs.
+main() {
+    local cmd="${1:-help}"; [ $# -eq 0 ] || shift
+    case "$cmd" in
+        help|-h|--help) usage; exit ;;
+        install) cmd_install; exit ;;
+        backup) cmd_backup "$@"; exit ;;
+        status|start|stop|restart|logs|update|migrate)
+            need_access; "cmd_$cmd" "$@"; exit ;;
+        admin)
+            need_access; [ $# -gt 0 ] || set -- --help
+            # Named, because other apps here may have a "backend" or "postgres" too.
+            local be pg; be="$(container backend)"; pg="$(container postgres)"
+            [ -n "$be" ] && [ -n "$pg" ] || die "FIXAM is not running. Start it first: fixam start"
+            own python3 "$ROOT/backend/scripts/fixam_admin.py" --backend-container "$be" --pg-container "$pg" \
+                --db-user "$(dc exec -T postgres printenv POSTGRES_USER </dev/null)" \
+                --db-name "$(dc exec -T postgres printenv POSTGRES_DB </dev/null)" "$@"; exit ;;
+        *) usage >&2; die "Unknown command: $cmd" ;;
+    esac
+}
+main "$@"

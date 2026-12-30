@@ -259,6 +259,12 @@ Rebuild after changing code — the images bake in source, so an edit alone chan
 docker compose build backend simulator && docker compose up -d backend simulator
 ```
 
+## Running it on a server
+
+The `fixam` command starts, updates and backs up a server installation, with a
+choice of where backups are kept: the server itself, Google Drive, S3 storage,
+SFTP or a mounted folder. See [docs/SERVER_GUIDE.md](docs/SERVER_GUIDE.md).
+
 ## System Requirements
 
 All figures measured on the running stack, not estimated.

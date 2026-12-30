@@ -5,6 +5,12 @@ All notable changes to the FIXAM project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `fixam` command (`bin/fixam`) to manage a server: `status`, `start`, `stop`, `restart`, `logs`, `admin`, and `update`, which goes back to the previous version when a new one fails
+- Encrypted nightly backups with a weekly copy to Google Drive, S3 storage, SFTP or a folder, and commands to test and unpack them. See `docs/SERVER_GUIDE.md`
+
 ## [1.1.0] - 2026-04-30
 
 ### Added
