@@ -9,6 +9,7 @@ SELF="$ROOT/bin/fixam"
 COMMAND_FILE=/usr/local/bin/fixam
 MARK="# Written by the FIXAM installer"
 BACKUP_UNIT=fixam-backup
+WEBSITE_UNIT=fixam-website
 BACKUP_COMMAND=/usr/local/bin/fixam-backup
 BACKUP_ENV=/etc/fixam/backup.env
 RCLONE_CONF=/etc/fixam/rclone.conf
@@ -51,7 +52,8 @@ Backups (need sudo):
   admin <command>      Administrator access: list, check-2fa, grant, reset-password
   install              Install this command (needs sudo)
 
-Parts: backend (bot and API), frontend (website), ai-engine, postgres, nominatim (addresses)
+Parts: backend (bot and API), frontend (reporting site), ai-engine, postgres,
+nominatim (addresses), and website if the separate fixam-website is installed
 EOF
 }
 
@@ -120,6 +122,26 @@ wait_for() { # part, seconds
     return 1
 }
 
+# The project website is a separate, optional service outside Docker. It is only
+# touched when named: the platform does not need it.
+has_website() { systemctl cat "$WEBSITE_UNIT.service" >/dev/null 2>&1; }
+website_answers() {
+    local port; port="$(systemctl show -p Environment --value "$WEBSITE_UNIT.service" | tr ' ' '\n' | sed -n 's/^PORT=//p')"
+    curl -fsS -m 8 -o /dev/null "http://127.0.0.1:${port:-6000}/" 2>/dev/null
+}
+website() { # start, stop or restart
+    has_website || die "The website is not installed on this server."
+    need_root "$1 website"
+    if [ "$1" = stop ]; then
+        systemctl disable --now -q "$WEBSITE_UNIT.service" || die "Could not stop the website."
+        say "The website is stopped, also after a reboot, until: sudo fixam start website"; return
+    fi
+    systemctl enable -q "$WEBSITE_UNIT.service" && systemctl "$1" "$WEBSITE_UNIT.service" || die "Could not $1 the website."
+    local i
+    for i in $(seq 1 20); do website_answers && { say "website is running."; return; }; sleep 1; done
+    die "The website does not answer. See: fixam logs website"
+}
+
 report() { # waits for the parts people depend on
     local p bad=0
     for p in postgres backend frontend; do
@@ -152,6 +174,15 @@ cmd_status() {
         [ "$state" = running ] && [ "$reply" != NO ] || bad=1
         printf '%-11s %-11s %-15s %s\n' "$p" "$state" "$boot" "$reply"
     done
+    if has_website; then
+        boot=no; reply=-; state=stopped
+        ! systemctl is-enabled -q "$WEBSITE_UNIT.service" 2>/dev/null || boot=yes
+        if systemctl is-active -q "$WEBSITE_UNIT.service"; then
+            state=running; if website_answers; then reply=yes; else reply=NO; fi
+        fi
+        [ "$boot$reply" = yesyes ] || bad=1
+        printf '%-11s %-11s %-15s %s\n' website "$state" "$boot" "$reply"
+    fi
     say
     systemctl is-enabled -q docker 2>/dev/null || { warn "Docker does not start at boot. Fix: sudo systemctl enable docker"; bad=1; }
     say "Version:      $(gitc log -1 --format='%h, %cd, %s' --date=short)"
@@ -226,6 +257,11 @@ cmd_restart() {
 
 cmd_logs() {
     local part='' follow=() a
+    if [ "${1:-}" = website ] || [ "${2:-}" = website ]; then
+        has_website || die "The website is not installed on this server."
+        [[ " $* " != *" -f "* ]] || follow=(-f)
+        exec journalctl -u "$WEBSITE_UNIT.service" -n 100 --no-pager -o short-iso "${follow[@]}"
+    fi
     for a in "$@"; do
         case "$a" in -f) follow=(-f) ;; *) check_part "$a"; part=$a ;; esac
     done
@@ -672,6 +708,7 @@ main() {
         install) cmd_install; exit ;;
         backup) cmd_backup "$@"; exit ;;
         status|start|stop|restart|logs|update|migrate)
+            case "$cmd:${1:-}" in start:website|stop:website|restart:website) website "$cmd"; exit ;; esac
             need_access; "cmd_$cmd" "$@"; exit ;;
         admin)
             need_access; [ $# -gt 0 ] || set -- --help

@@ -37,6 +37,10 @@ works as the owner, so no files end up owned by root.
 use it. `fixam stop all` stops that too. What you stop stays stopped after a
 reboot; everything else starts by itself.
 
+If the separate project website (the `fixam-website` service) is installed on the
+same server, `fixam status` shows it too, and `website` works as a part:
+`sudo fixam restart website`. It is only started or stopped when you name it.
+
 ## Updating
 
 `fixam update` builds the new version while the old one keeps running, saves a
