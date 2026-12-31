@@ -106,6 +106,11 @@ url_of() {
     a="$(address "$1" "$inner")"
     [ -n "$a" ] && [ "${a##*:}" != 0 ] && echo "http://$a$path"
 }
+# Every model loads separately, so the engine can answer while speech is broken.
+engine_ready() { curl -fsS -m 20 "$(url_of ai-engine)" 2>/dev/null | grep -Eq '"ready": ?true'; }
+engine_missing() { # the models that did not load
+    curl -fsS -m 20 "$(url_of ai-engine)" 2>/dev/null | grep -oE '"[a-z_]+": ?\{"loaded": ?false' | cut -d'"' -f2 | tr '_' ' ' | paste -sd, | sed 's/,/, /g'
+}
 answers() { local u; u="$(url_of "$1")" && curl -fsS -m 8 -o /dev/null "$u" 2>/dev/null; }
 sql() { dc exec -T postgres sh -c 'exec psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$@"; }
 
@@ -147,7 +152,9 @@ report() { # waits for the parts people depend on
     for p in postgres backend frontend; do
         if wait_for "$p" 90; then say "$p is running."; else warn "$p does not answer. See: fixam logs $p"; bad=1; fi
     done
-    answers ai-engine || say "The AI engine is still loading. That can take a few minutes; the bot works meanwhile, without transcription."
+    if engine_ready; then say "ai-engine is running."
+    elif answers ai-engine; then warn "The AI engine runs, but this did not load: $(engine_missing). See: fixam logs ai-engine"
+    else say "The AI engine is still loading. That can take a few minutes; the bot works meanwhile, without transcription."; fi
     return $bad
 }
 
@@ -169,6 +176,7 @@ cmd_status() {
                 if sql -c 'SELECT 1' </dev/null >/dev/null 2>&1; then reply=yes; else reply=NO; fi
             elif [ -n "$(url_of "$p")" ]; then
                 if answers "$p"; then reply=yes; else reply=NO; fi
+                if [ "$p$reply" = ai-engineyes ] && ! engine_ready; then reply="PARTLY, not loaded: $(engine_missing)"; bad=1; fi
             fi
         fi
         [ "$state" = running ] && [ "$reply" != NO ] || bad=1
@@ -365,6 +373,14 @@ c = json.load(sys.stdin)
 for n, s in sorted(c["services"].items()):
     if "build" in s: print(n, s.get("image") or c["name"] + "-" + n)'; }
 
+engine_still_works() { # the container of an engine that worked before the update, or nothing
+    [ -n "$1" ] && [ "$1" != "$(container ai-engine)" ] || return 0
+    say "Waiting for the new AI engine to load its models"
+    wait_for ai-engine 300 || { warn "The AI engine is still loading. Check it later with: fixam status"; return 0; }
+    engine_ready && return 0
+    warn "The new AI engine did not load: $(engine_missing)"; return 1
+}
+
 cmd_update() {
     local rebuild=false
     case "${1:-}" in '') ;; --rebuild) rebuild=true ;; *) die "Unknown option: $1" ;; esac
@@ -395,6 +411,8 @@ $changed"
     fi
     back() { gitc reset --keep --quiet "$old" || warn "The code could not be set back to $old."; }
 
+    local engine=''; ! engine_ready || engine="$(container ai-engine)"
+
     step "Building. The platform keeps running meanwhile"
     local images part image id
     if ! dc config --quiet || ! images="$(built_images)"; then back; die "The new settings are not valid. The old version keeps running."; fi
@@ -424,13 +442,13 @@ $changed"
     fi
 
     step "Restarting what changed"
-    if dc up -d --no-build && report; then
+    if dc up -d --no-build && report && engine_still_works "$engine"; then
         printf '%s\n' "$new" | own tee "$mark" >/dev/null
         say; say "FIXAM is up to date: $(gitc log -1 --format='%h %s')"
         return
     fi
-    warn "The new version does not work. Last log lines of the backend:"
-    dc logs --tail=25 backend >&2
+    warn "The new version does not work. Last log lines:"
+    dc logs --tail=25 backend ai-engine >&2
     step "Putting the previous version back"
     put_back_images; back
     dc up -d --no-build && report || die "The previous version does not answer either. See: fixam status"

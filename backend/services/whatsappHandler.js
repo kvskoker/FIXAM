@@ -2274,6 +2274,7 @@ class FixamHandler {
             let mediaUrl = '';
             let transcribedText = '';
             let transcriptionConfidence = null;
+            let transcriptionFailed = false;
 
             if (downloadResult) {
             // Check duration first
@@ -2316,6 +2317,7 @@ class FixamHandler {
             // admin timeline.
             transcribedText = sanitizer.sanitizeText(transcription.text, { maxLength: MAX_MESSAGE_LENGTH });
             transcriptionConfidence = transcription.confidence;
+            transcriptionFailed = transcription.failed === true;
 
             // A voice note is already capped at five minutes, but a fast talker
             // can exceed the description limit that far inside that. Truncate
@@ -2398,9 +2400,11 @@ class FixamHandler {
             });
 
             await this.sendMessage(fromNumber, withNav(
-                `I could not make out that voice note.\n\n`
+                (transcriptionFailed
+                    ? `Sorry, I cannot turn voice notes into text right now. Your recording is fine.\n\n`
+                    : `I could not make out that voice note.\n\n`)
                 + `1. *Type* the description instead\n`
-                + `2. *Record again* - somewhere quieter helps\n`
+                + `2. *Record again*${transcriptionFailed ? '' : ' - somewhere quieter helps'}\n`
                 + `3. *Submit without a description* - your recording stays attached\n\n`
                 + `_Or just type the description now._`));
             return;

@@ -179,7 +179,9 @@ async function transcribeAudio(buffer, filename, contentType) {
             };
         } catch (error) {
             logger.logError('ai_debug', 'Transcription failed', error);
-            return { text: '', confidence: null };
+            // `failed` sets "the engine is down" apart from "nothing was
+            // understood": asking someone to record again only helps the second.
+            return { text: '', confidence: null, failed: true };
         }
     });
 }

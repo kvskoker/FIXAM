@@ -10,3 +10,4 @@ docker-compose.yml text eol=lf
 *.yml  text eol=lf
 *.yaml text eol=lf
 bin/fixam text eol=lf
+requirements.lock text eol=lf

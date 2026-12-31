@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fixam` command (`bin/fixam`) to manage a server: `status`, `start`, `stop`, `restart`, `logs`, `admin`, and `update`, which goes back to the previous version when a new one fails
 - Encrypted nightly backups with a weekly copy to Google Drive, S3 storage, SFTP or a folder, and commands to test and unpack them. See `docs/SERVER_GUIDE.md`
 
+### Changed
+- The AI engine's packages have fixed versions (`backend/ai_service/requirements.lock`)
+- `fixam status` shows when one of the AI models did not load, and `fixam update` goes back when a new AI engine is worse than the old one
+- When transcription is down, the bot says so instead of asking the citizen to record again
+
+### Fixed
+- Voice notes were not transcribed after a rebuild, because a newer PyTorch no longer worked with the speech library
+
 ## [1.1.0] - 2026-04-30
 
 ### Added

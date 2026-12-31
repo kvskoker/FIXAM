@@ -1,13 +1,24 @@
+# What the service needs. The build does not install from this file but from
+# requirements.lock, which fixes the version of every package: newer releases do
+# not always work together. After a change here, make a new lock with uv and test
+# a voice note before deploying. Use a date a few weeks back:
+#
+#   uv pip compile requirements.txt -o requirements.lock --python-version 3.11 \
+#       --torch-backend cpu --no-emit-package torch --no-emit-package torchaudio \
+#       --no-emit-package torchvision --exclude-newer 2026-08-01
+#
+# The three torch versions are also in the Dockerfile. Keep them the same.
+torch==2.11.0
+torchaudio==2.11.0
+torchvision==0.26.0
 fastapi
 uvicorn
 python-multipart
 nudenet
-torch
 transformers
-# Speech-to-text. NeMo powers the default Parakeet engine; transformers (above)
-# still provides Whisper when ASR_ENGINE=whisper. librosa/soundfile decode and
-# resample uploads to the 16 kHz mono Parakeet expects.
-nemo_toolkit[asr]
+# Speech-to-text. NeMo runs Parakeet; librosa/soundfile decode and resample
+# uploads to the 16 kHz mono it expects.
+nemo_toolkit[asr]==2.7.3
 librosa
 soundfile
 accelerate

@@ -7,8 +7,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 
-COPY requirements.txt .
+COPY requirements.lock .
 
+# Every version is fixed (see requirements.txt). Without that, a rebuild once
+# picked up a new torch that the speech library could not work with.
+#
 # Two separate installs, each against ONE index.
 #
 # torch and torchaudio come from PyTorch's CPU index (the PyPI builds pull in
@@ -26,7 +29,7 @@ COPY requirements.txt .
 # ImportError whose message is empty in the log.
 RUN pip install --no-cache-dir --timeout 300 --retries 10 \
         --index-url https://download.pytorch.org/whl/cpu \
-        torch torchaudio torchvision
+        torch==2.11.0 torchaudio==2.11.0 torchvision==0.26.0
 
 # Retried as a whole. pip's own --retries covers a failed download, but not a
 # truncated index page or an SSL drop mid-resolve, which kill the run outright
@@ -34,9 +37,13 @@ RUN pip install --no-cache-dir --timeout 300 --retries 10 \
 # of connection this is deployed over. The trailing test makes a genuine
 # failure after all attempts fail the build rather than pass silently.
 RUN n=0; until [ $n -ge 3 ]; do \
-        pip install --no-cache-dir --timeout 300 --retries 10 -r requirements.txt && break; \
+        pip install --no-cache-dir --timeout 300 --retries 10 -r requirements.lock && break; \
         n=$((n+1)); echo "pip attempt $n failed; retrying in 20s"; sleep 20; \
     done; [ $n -lt 3 ]
+
+# Packages that install may still not work together, and the service would then
+# start without speech. Fail here instead, while the old version still runs.
+RUN python -c "import nemo.collections.asr, nudenet, sentence_transformers; from transformers import AutoImageProcessor"
 
 # Runtime media tooling. librosa decodes uploads through ffmpeg for anything
 # libsndfile cannot read directly (WhatsApp voice notes are ogg/opus), and
